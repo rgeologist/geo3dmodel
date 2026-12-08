@@ -32,7 +32,7 @@ import xarray as xr
 
 import geokitpy as gkp
 from .model3d_abstract import Model3D_abstract
-from . import model3d as m3d
+from . import geometry3d as m3d
 
 
 class Model3D_plotly(Model3D_abstract):
@@ -1764,7 +1764,7 @@ def create_plane_hull_traces(
         tri_i, tri_j, tri_k = triangles.T
         outline_verts = disk
     else:
-        plane = gkp.Plane(float(strike), float(dip))
+        plane = gkp.Plane.from_strikedip(float(strike), float(dip))
         rot_matrix = plane.axes.as_matrix.T
         change_base_matrix = np.linalg.inv(rot_matrix)
 

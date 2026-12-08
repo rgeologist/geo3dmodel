@@ -7,7 +7,7 @@ Created on Tue Apr  1 17:10:30 2025
 
 from typing import Any
 
-from .model3d import *
+from .geometry3d import *
 from .model3d_abstract import Model3D_abstract
 from .model3d_plotly import Model3D_plotly
 

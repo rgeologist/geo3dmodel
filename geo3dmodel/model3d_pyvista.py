@@ -179,6 +179,8 @@ class Model3D_pyvista(Model3D_abstract):
         if mesh_kwargs is None:
             mesh_kwargs = {}
         pass
+
+    add_one_structure_as_disk = plot_one_structure_as_disk
     
     def add_structured_grid(self, data_array: Any, grid_name: str) -> None:
         """Add a structured grid to the multi-block dataset.

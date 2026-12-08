@@ -6,7 +6,7 @@
 
 ## 🌟 Features
 
-- **Core Modeling (`model3d.py`):** Allows you to build and manipulate 3D objects commonly used in geosciences.
+- **Core Modeling (`geometry3d.py`):** Allows you to build and manipulate 3D objects commonly used in geosciences.
 - **Abstract Base Engine:** A clean `Model3D_abstract` interface defining standard methods for 3D modeling.
 - **Multiple Visualization Backends:** The Plotly and PyVista implementations allow you to easily plot and visualize the 3D objects you've built.
   - **PyVista (`model3d_pyvista`)**: High-performance, VTK-based 3D rendering for large and complex geological datasets.
@@ -34,10 +34,10 @@ Here is a quick overview of how you can use the package to build and visualize y
 
 ### Building 3D Objects
 ```python
-from geo3dmodel import model3d
+from geo3dmodel import geometry3d
 
 # Build a generic rectangular mesh
-vertices, faces = model3d.build_rectangular_mesh(...)
+vertices, faces = geometry3d.build_rectangular_mesh(...)
 ```
 
 ### Using the PyVista Backend
@@ -96,7 +96,7 @@ The test suite gracefully skips backend-specific tests if the respective optiona
 
 ## 🛠️ Architecture
 
-- `geo3dmodel/model3d.py`: Core logic allowing you to build common 3D geoscience objects.
+- `geo3dmodel/geometry3d.py`: Core logic allowing you to build common 3D geoscience objects.
 - `geo3dmodel/model3d_abstract.py`: The abstract base class dictating the API contract.
 - `geo3dmodel/model3d_pyvista.py`: The concrete PyVista implementation for plotting.
 - `geo3dmodel/model3d_plotly.py`: The concrete Plotly implementation for plotting.

@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import matplotlib.pyplot as plt
 
 from .model3d_abstract import Model3D_abstract
-from . import model3d as m3d
+from . import geometry3d as m3d
 
 class Model3D_matplotlib(Model3D_abstract):
     """3D Model representation using Matplotlib.

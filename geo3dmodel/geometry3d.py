@@ -15,7 +15,7 @@ from typing import (Callable, Union, List, Tuple,
                     Optional, Literal, Sequence, Any)
 # import re
 import operator as py_operator
-from dataclasses import dataclass, field
+from dataclasses import dataclass#, field
 
 import numpy as np
 from numpy.typing import NDArray, ArrayLike
@@ -62,6 +62,7 @@ except ImportError:
     HAS_TRIMESH = False
     trimesh = None
 
+
 try:
     import geopandas
     HAS_GEOPANDAS = True
@@ -77,7 +78,7 @@ except ImportError:
     go = None
 
 from geokitpy import geotensors as gkp
-from geokitpy.geotensors import Plane, Vector
+# from geokitpy.geotensors import Plane, Vector
 from geokitpy import geogis
 
 PointCollection = Union[List[Point], Tuple[Point, ...],
@@ -313,7 +314,7 @@ def rotate_flat_polygon_strike_dip(*, x: NDArray, y: NDArray, strike: float, dip
     """
     z = np.zeros_like(x)
     coords = np.vstack((x,y,z))    
-    rot_mat = np.asarray(gkp.Plane(strike,dip).axes.T)
+    rot_mat = np.asarray(gkp.Plane.from_strikedip(strike, dip).axes.T)
     new_coords = ((rot_mat @ coords)).T    
     return new_coords
 
@@ -347,7 +348,7 @@ def generate_disks_around_path(cylinder:CylinderAlongPath)->list:
     if (cylinder.strike_disks is not None) & (cylinder.dip_disks is not None):
         if not (np.asarray(cylinder.strike_disks).shape==np.asarray(cylinder.dip_disks).shape):
             raise ValueError("Input strike and dip must have the same length")
-        planes = gkp.Plane(cylinder.strike_disks, cylinder.dip_disks)
+        planes = gkp.Plane.from_strikedip(cylinder.strike_disks, cylinder.dip_disks)
     else:
         planes = gkp.Vector.from_path(path_arr).view(gkp.Plane)
     
@@ -589,39 +590,75 @@ def xy_grid(origin: tuple,
     return X, np.flipud(Y)
 
 
-def build_rectangular_mesh(*, strike: float, dip: float, center: Tuple[float, float, float], i_elements: int, i_length: float,
-                           j_elements: int, j_length: float) -> Tuple[np.ndarray, np.ndarray]:
+def build_rectangular_mesh(
+    *,
+    strike: float,
+    dip: float,
+    center: Tuple[float, float, float],
+    i_elements: int = 2,
+    i_length: float,
+    j_elements: int = 2,
+    j_length: float,
+) -> Tuple[np.ndarray, np.ndarray]:
     """Builds a 3D rectangular mesh with a specified strike, dip, and dimensions.
 
     Args:
-        strike (float): The strike angle.
-        dip (float): The dip angle.
+        strike (float): The strike angle in degrees (Right-Hand Rule).
+        dip (float): The dip angle in degrees.
         center (Tuple[float, float, float]): The center coordinates.
-        i_elements (int): Number of elements along the I axis.
-        i_length (float): Total length along the I axis.
-        j_elements (int): Number of elements along the J axis.
-        j_length (float): Total length along the J axis.
+        i_elements (int): Number of nodes along the strike (I) axis (>= 2).
+        i_length (float): Total length along the strike (I) axis (> 0).
+        j_elements (int): Number of nodes along the up-dip (J) axis (>= 2).
+        j_length (float): Total length along the up-dip (J) axis (> 0).
 
     Returns:
-        Tuple[np.ndarray, np.ndarray]: The 3D coordinates and delaunay triangles.
+        Tuple[np.ndarray, np.ndarray]: The 3D node coordinates ``(i_elements * j_elements, 3)``
+        and triangle face indices ``(2 * (i_elements - 1) * (j_elements - 1), 3)`` wound
+        counter-clockwise around the upward plane normal.
     """
-    import matplotlib.tri as tri
-    
-    i_points = np.linspace(-i_length/2,i_length/2,i_elements)
-    j_points = np.linspace(-j_length/2,j_length/2,j_elements)
-    xy = np.array(list(itertools.product(i_points, j_points)))
-    
-    x,y = xy.T
-    triang = tri.Triangulation(x,y)
-    delaunay_triangles=triang.triangles
-    
-    z = np.atleast_2d([0]*xy.shape[0]).T
+    check_strike_dip(strike, dip)
+    if i_elements < 2 or j_elements < 2:
+        raise ValueError("i_elements and j_elements must both be at least 2.")
+    if i_length <= 0 or j_length <= 0:
+        raise ValueError("i_length and j_length must both be positive.")
+
+    center_arr = np.asarray(center, dtype=float).ravel()
+    if center_arr.shape != (3,) or not np.all(np.isfinite(center_arr)):
+        raise ValueError(f"center must contain 3 finite coordinates, got {center!r}.")
+
+    i_points = np.linspace(-i_length / 2.0, i_length / 2.0, int(i_elements))
+    j_points = np.linspace(-j_length / 2.0, j_length / 2.0, int(j_elements))
+    grid_ii, grid_jj = np.meshgrid(i_points, j_points, indexing="ij")
+    xy = np.column_stack((grid_ii.ravel(), grid_jj.ravel()))
+
+    ix = np.arange(int(i_elements) - 1, dtype=int)
+    jy = np.arange(int(j_elements) - 1, dtype=int)
+    cell_i, cell_j = np.meshgrid(ix, jy, indexing="ij")
+    v00 = (cell_i * int(j_elements) + cell_j).ravel()
+    v01 = v00 + 1
+    v10 = v00 + int(j_elements)
+    v11 = v10 + 1
+    triangles = np.vstack(
+        (
+            np.column_stack((v00, v10, v11)),
+            np.column_stack((v00, v11, v01)),
+        )
+    )
+
+    z = np.zeros((xy.shape[0], 1), dtype=float)
     coords = np.concatenate((xy, z), axis=1).T
-    # breakpoint()
-    rot_mat = gkp.Plane(strike,dip).axes.as_matrix.T
-    center = np.array(center).reshape(3,-1)
-    new_coords = (rot_mat @ coords) + center
-    return new_coords.T, delaunay_triangles
+
+    strike_rad = np.radians(float(strike))
+    dip_rad = np.radians(float(dip))
+    sin_s, cos_s = np.sin(strike_rad), np.cos(strike_rad)
+    sin_d, cos_d = np.sin(dip_rad), np.cos(dip_rad)
+    u_hat = np.array([sin_s, cos_s, 0.0], dtype=float)
+    v_hat = np.array([-cos_s * cos_d, sin_s * cos_d, sin_d], dtype=float)
+    n_hat = np.array([cos_s * sin_d, -sin_s * sin_d, cos_d], dtype=float)
+    rot_mat = np.column_stack((u_hat, v_hat, n_hat))
+
+    new_coords = (rot_mat @ coords) + center_arr.reshape(3, 1)
+    return new_coords.T, triangles
 
 
 def z_for_plane3d(point_on_plane: tuple, plane: Optional[gkp.Plane] = None,
@@ -638,7 +675,7 @@ def z_for_plane3d(point_on_plane: tuple, plane: Optional[gkp.Plane] = None,
         Callable: A function taking (x, y) and returning z.
     """
     if plane is None:
-        plane = gkp.Plane(strike, dip)
+        plane = gkp.Plane.from_strikedip(strike, dip)
         
     d = (-1*(plane*point_on_plane).sum()).view(np.ndarray)
     
@@ -1204,7 +1241,7 @@ def project_structures_to_xsection(
     )
 
     planes = [
-        gkp.Plane(getattr(row, strike_col), getattr(row, dip_col))
+        gkp.Plane.from_strikedip(getattr(row, strike_col), getattr(row, dip_col))
         for row in structural_measurements.itertuples()
     ]
     plane_iter = iter(zip(planes, planes_origins))
@@ -1321,7 +1358,7 @@ def intersect_structures_and_xsection(
     # generate list of structural planes
     strike_list = [getattr(row, strike_col) for row in structural_data.itertuples()]
     dip_list = [getattr(row, dip_col) for row in structural_data.itertuples()]
-    planes_list = [gkp.Plane(strike, dip) for strike, dip in zip(strike_list, dip_list)]
+    planes_list = [gkp.Plane.from_strikedip(strike, dip) for strike, dip in zip(strike_list, dip_list)]
     planes = np.array(planes_list).view(gkp.Plane)
 
     # calculate trend of xsection at each point
@@ -1330,7 +1367,7 @@ def intersect_structures_and_xsection(
     ]
     xsection_vectors = gkp.Vector(xsection_vectors_df.values)
     xsection_trends = xsection_vectors.trend
-    xsection_planes = gkp.Plane(xsection_trends, [90] * len(xsection_trends))
+    xsection_planes = gkp.Plane.from_strikedip(xsection_trends, [90] * len(xsection_trends))
 
     # Get intersections between structural planes and the xsection and make sure
     # those intersections are vectors pointing down
@@ -1487,6 +1524,37 @@ def orientations_to_pcloud(strikes: ArrayLike, dips: ArrayLike, centers: ArrayLi
         
     df = pd.DataFrame(arr, columns=['x','y','z'])
     return df
+
+# def iterator_linestring(linestring: LineString, length:float, num_pts:int):
+#     '''Returns an iterator formed by a list of points of len num_pts covering a distance
+#     length along the linestring    
+    
+#     '''
+#     dist=0
+#     while dist < linestring.length:
+#         yield [linestring.interpolate(dist + (seg+1) * length/num_pts) for seg in range(num_pts)]
+#         dist += length
+
+# def fit_planes_along_3D_linestring(linestring: LineString, length:float, num_pts:int):
+#     '''
+#     Takes a LineString object and iterates through segments defined by length and num_pts
+#     to fit a plane on each segment
+    
+#     '''
+#     if num_pts <3:
+#         raise ValueError('num_pts must be at least 3')
+    
+#     if not linestring.has_z:
+#         raise ValueError('linestring must have a Z coordinate')
+
+#     results_list = []
+#     for segment in iterator_linestring(linestring, length, num_pts):
+#         coords = np.array([[pt.x,pt.y,pt.z] for pt in segment])
+#         coords_df = pd.DataFrame(coords, columns=['x','y','z'])
+#         plane, residual = coords_df.fit_plane_to_points(method="pca", residual_type= "orthogonal_sum")
+#         center = segment.interpolate(segment.length*0.5)
+#         results_list.append((plane, residual, center))
+#     return results_list
 
 def rotation_matrix(new_x: Union[Tuple, List, ArrayLike, gkp.Vector], new_y: Union[Tuple, List, ArrayLike, gkp.Vector], new_z: Union[Tuple, List, ArrayLike, gkp.Vector]) -> np.ndarray:
     """Calculates a rotation matrix.
@@ -3875,7 +3943,7 @@ if __name__ == '__main__':
             cap_ends= False)
     list_rings = generate_disks_around_path(cylinder)
     
-    disk=build_disk_parallel_to_plane(plane=gkp.Plane(0,80),
+    disk=build_disk_parallel_to_plane(plane=gkp.Plane.from_strikedip(0, 80),
                                  center=(10,50,150),
                                  radius=10,
                                  num_sides=10)
