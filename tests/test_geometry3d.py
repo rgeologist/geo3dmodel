@@ -1,3 +1,4 @@
+import json
 import numpy as np
 import pandas as pd
 import pytest
@@ -32,7 +33,10 @@ except ImportError:
     gpd = None
 
 from geo3dmodel.geometry3d import (
+    SURFACE_EXPORT_VERSION,
     Trimesh3d,
+    save_surfaces_to_json,
+    load_surfaces_from_json,
     build_rectangular_mesh,
     build_surface_from_disks,
     build_vertical_surface,
@@ -606,3 +610,121 @@ def test_build_rectangular_mesh_grid_and_validation():
         build_rectangular_mesh(strike=0.0, dip=45.0, center=(0, 0), i_elements=2, i_length=10, j_elements=2, j_length=10)
     with pytest.raises(TypeError):
         build_rectangular_mesh(strike=np.nan, dip=45.0, center=(0, 0, 0), i_elements=2, i_length=10, j_elements=2, j_length=10)
+
+
+def test_trimesh3d_metadata_and_dict_roundtrip():
+    verts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.5]])
+    faces = np.array([[0, 1, 2]])
+
+    # Backward compatibility: default metadata is empty dict
+    default_mesh = Trimesh3d(vertices=verts, faces=faces)
+    assert default_mesh.metadata == {}
+
+    # Custom metadata with NumPy scalars/arrays
+    meta = {
+        "id": "g_abc123",
+        "name": "Plane 1 (PCA)",
+        "strike": np.float64(45.5),
+        "inliers": np.int64(10),
+        "centroid": np.array([1.0, 2.0, 3.0]),
+        "nested": {"rmse": np.float32(0.25)},
+    }
+    mesh = Trimesh3d(vertices=verts, faces=faces, metadata=meta)
+    as_dict = mesh.to_dict()
+    assert isinstance(as_dict["strike"], float)
+    assert isinstance(as_dict["inliers"], int)
+    assert as_dict["centroid"] == [1.0, 2.0, 3.0]
+    assert np.allclose(as_dict["vertices"], verts)
+    assert as_dict["faces"] == [[0, 1, 2]]
+    json.dumps(as_dict)  # Must be strictly JSON-serializable
+
+    reloaded = Trimesh3d.from_dict(as_dict)
+    assert np.allclose(reloaded.vertices, verts)
+    assert np.array_equal(reloaded.faces, faces)
+    assert reloaded.metadata["id"] == "g_abc123"
+    assert reloaded.metadata["name"] == "Plane 1 (PCA)"
+    assert reloaded.metadata["strike"] == 45.5
+    assert reloaded.metadata["inliers"] == 10
+    assert reloaded.metadata["centroid"] == [1.0, 2.0, 3.0]
+
+    # Nested "metadata" dict style
+    nested_dict = {
+        "vertices": verts.tolist(),
+        "faces": faces.tolist(),
+        "metadata": {"name": "Nested"},
+    }
+    reloaded_nested = Trimesh3d.from_dict(nested_dict)
+    assert reloaded_nested.metadata == {"name": "Nested"}
+
+    # Empty arrays handled cleanly
+    empty_mesh = Trimesh3d.from_dict({"vertices": [], "faces": []})
+    assert empty_mesh.vertices.shape == (0, 3)
+    assert empty_mesh.faces.shape == (0, 3)
+
+    # Validation errors
+    with pytest.raises(ValueError):
+        Trimesh3d.from_dict({"vertices": verts.tolist()})
+    with pytest.raises(ValueError):
+        Trimesh3d.from_dict({"vertices": [[0, 1]], "faces": faces.tolist()})
+    with pytest.raises(ValueError):
+        Trimesh3d.from_dict({"vertices": verts.tolist(), "faces": [[0, 1]]})
+
+
+def test_save_and_load_surfaces_json(tmp_path):
+    s1 = Trimesh3d(
+        vertices=[[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+        faces=[[0, 1, 2]],
+        metadata={"name": "S1", "geom_type": "plane", "dip": 30.0},
+    )
+    s2 = Trimesh3d(
+        vertices=[[1, 1, 1], [2, 1, 1], [1, 2, 1], [2, 2, 1]],
+        faces=[[0, 1, 2], [1, 3, 2]],
+        metadata={"name": "S2", "geom_type": "surface", "method": "rbf"},
+    )
+
+    out_file = tmp_path / "nested" / "surfaces.json"
+    saved = save_surfaces_to_json([s1, s2], out_file)
+    assert saved == out_file
+    assert out_file.is_file()
+
+    loaded = load_surfaces_from_json(out_file)
+    assert len(loaded) == 2
+    assert np.allclose(loaded[0].vertices, s1.vertices)
+    assert np.array_equal(loaded[0].faces, s1.faces)
+    assert loaded[0].metadata == s1.metadata
+    assert np.allclose(loaded[1].vertices, s2.vertices)
+    assert np.array_equal(loaded[1].faces, s2.faces)
+    assert loaded[1].metadata == s2.metadata
+
+    # Single surface dict JSON
+    single_file = tmp_path / "single.json"
+    single_file.write_text(json.dumps(s1.to_dict()), encoding="utf-8")
+    loaded_single = load_surfaces_from_json(single_file)
+    assert len(loaded_single) == 1
+    assert np.allclose(loaded_single[0].vertices, s1.vertices)
+    assert loaded_single[0].metadata["name"] == "S1"
+
+    # Raw JSON list
+    list_file = tmp_path / "list.json"
+    list_file.write_text(json.dumps([s1.to_dict(), s2.to_dict()]), encoding="utf-8")
+    loaded_list = load_surfaces_from_json(list_file)
+    assert len(loaded_list) == 2
+
+    # Unsupported future version
+    future_file = tmp_path / "future.json"
+    future_file.write_text(
+        json.dumps({"version": SURFACE_EXPORT_VERSION + 99, "surfaces": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="version"):
+        load_surfaces_from_json(future_file)
+
+    # Invalid structure
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text(json.dumps({"foo": "bar"}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_surfaces_from_json(bad_file)
+
+    # Missing file
+    with pytest.raises(FileNotFoundError):
+        load_surfaces_from_json(tmp_path / "does_not_exist.json")

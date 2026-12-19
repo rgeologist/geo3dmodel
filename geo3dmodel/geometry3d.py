@@ -6,16 +6,18 @@ Created on Tue Oct 12 07:36:15 2021
 @author: Raymi Castilla
 """
 from os import PathLike
+from pathlib import Path
 from copy import copy
 import itertools
+import json
 import numbers
 import logging
 logger = logging.getLogger(__name__)
-from typing import (Callable, Union, List, Tuple,
+from typing import (Callable, Union, List, Tuple, Dict,
                     Optional, Literal, Sequence, Any)
 # import re
 import operator as py_operator
-from dataclasses import dataclass#, field
+from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.typing import NDArray, ArrayLike
@@ -84,15 +86,73 @@ from geokitpy import geogis
 PointCollection = Union[List[Point], Tuple[Point, ...],
                         MultiPoint, np.ndarray, pd.DataFrame]
 
+SURFACE_EXPORT_VERSION: int = 1
+
+
+def _to_jsonable(obj: Any) -> Any:
+    """Recursively convert NumPy and container values to JSON-serializable types."""
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    return obj
+
+
 @dataclass
 class Trimesh3d:
-    """Dataclass container for 3D surface vertices and faces."""
+    """Dataclass container for 3D surface vertices, faces, and optional metadata."""
     vertices: np.ndarray
     faces: np.ndarray
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.vertices = np.asarray(self.vertices)
         self.faces = np.asarray(self.faces)
+        if self.metadata is None:
+            self.metadata = {}
+        elif not isinstance(self.metadata, dict):
+            self.metadata = dict(self.metadata)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize this mesh and its metadata to a JSON-compatible dictionary."""
+        out: Dict[str, Any] = {
+            str(k): _to_jsonable(v)
+            for k, v in self.metadata.items()
+            if k not in ("vertices", "faces")
+        }
+        out["vertices"] = np.asarray(self.vertices, dtype=float).tolist()
+        out["faces"] = np.asarray(self.faces, dtype=int).tolist()
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Trimesh3d":
+        """Reconstruct a Trimesh3d instance from a serialized dictionary."""
+        if not isinstance(data, dict) or "vertices" not in data or "faces" not in data:
+            raise ValueError("Surface dictionary must be a dict containing 'vertices' and 'faces'.")
+
+        vertices = np.asarray(data["vertices"], dtype=float)
+        if vertices.size == 0:
+            vertices = vertices.reshape(0, 3)
+        elif vertices.ndim != 2 or vertices.shape[1] != 3:
+            raise ValueError(f"Expected 'vertices' with shape (N, 3), got {vertices.shape}.")
+
+        faces = np.asarray(data["faces"], dtype=int)
+        if faces.size == 0:
+            faces = faces.reshape(0, 3)
+        elif faces.ndim != 2 or faces.shape[1] != 3:
+            raise ValueError(f"Expected 'faces' with shape (M, 3), got {faces.shape}.")
+
+        extra = {k: v for k, v in data.items() if k not in ("vertices", "faces")}
+        if set(extra.keys()) == {"metadata"} and isinstance(extra["metadata"], dict):
+            metadata = dict(extra["metadata"])
+        else:
+            metadata = extra
+
+        return cls(vertices=vertices, faces=faces, metadata=metadata)
 
     @property
     def triangles(self) -> np.ndarray:
@@ -116,6 +176,92 @@ class Trimesh3d:
 
     to_xyz_ijk = unpack
     unpack_xyz_ijk = unpack
+    
+    def to_trimesh_lib(self, **kwargs):
+        if not HAS_TRIMESH or trimesh is None:
+            raise RuntimeError("trimesh module needed to run this function")
+        mesh = trimesh.Trimesh(vertices=self.vertices, faces=self.faces)
+        return mesh
+    
+    def subdivide_to_size(self, *,
+                          max_edge:float,
+                          max_iter:int=10,
+                          return_index:bool=False):
+        if not HAS_TRIMESH or trimesh is None:
+            raise RuntimeError("trimesh module needed to run this function")
+        results = trimesh.remesh.subdivide_to_size(self.vertices, self.faces,
+                                                  max_edge,
+                                                  max_iter=max_iter,
+                                                  return_index=return_index)
+        vertices, faces = results[:2]
+        if return_index:
+            index = results[2]
+            return vertices, faces, index
+        else:
+            return vertices, faces
+    
+    def distance_pts_to_surface(self, points):
+        '''
+        points: (m x 3)
+        
+        '''
+        if not HAS_TRIMESH or trimesh is None:
+            raise RuntimeError("trimesh module needed to run this function")
+        
+        mesh = self.to_trimesh_lib()
+        closest, dist, tri_id = trimesh.proximity.closest_point(mesh, points)
+        return closest, dist, tri_id
+
+
+def save_surfaces_to_json(
+    surfaces: Sequence[Trimesh3d],
+    path: Union[str, PathLike],
+) -> Path:
+    """Save a sequence of Trimesh3d objects to a versioned JSON file."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": SURFACE_EXPORT_VERSION,
+        "surfaces": [s.to_dict() for s in surfaces],
+    }
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+    return out_path
+
+
+def load_surfaces_from_json(path: Union[str, PathLike]) -> List[Trimesh3d]:
+    """Load Trimesh3d objects from a JSON file produced by fit_pcloud or save_surfaces_to_json.
+
+    Supports:
+    - Versioned envelope dicts containing ``"surfaces": [...]``
+    - Single surface dicts containing ``"vertices"`` and ``"faces"``
+    - Raw JSON lists of surface dicts
+    """
+    src_path = Path(path)
+    with open(src_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    if isinstance(data, dict):
+        if "surfaces" in data:
+            version = data.get("version")
+            if version is not None:
+                if not isinstance(version, int) or isinstance(version, bool) or version > SURFACE_EXPORT_VERSION:
+                    raise ValueError(
+                        f"Unsupported surfaces JSON version {version!r} "
+                        f"(max supported: {SURFACE_EXPORT_VERSION})."
+                    )
+            raw_surfaces = data["surfaces"]
+            if not isinstance(raw_surfaces, list):
+                raise ValueError("Expected 'surfaces' to be a list of surface dicts.")
+            return [Trimesh3d.from_dict(item) for item in raw_surfaces]
+        if "vertices" in data and "faces" in data:
+            return [Trimesh3d.from_dict(data)]
+        raise ValueError("JSON object must contain 'surfaces' or both 'vertices' and 'faces'.")
+
+    if isinstance(data, list):
+        return [Trimesh3d.from_dict(item) for item in data]
+
+    raise ValueError("Surfaces JSON must contain a dict or a list of surface dicts.")
 
 
 def intersect_trimesh_with_polyline(mesh: Trimesh3d, path: shapely.LineString) -> Tuple[List[float], List[float]]:
@@ -3982,5 +4128,34 @@ if __name__ == '__main__':
         name='cylinder',
     ))
     fig.update_layout(scene_aspectmode="data")  # preserve true proportions
-    fig.show()    
+    fig.show()
+
+
+from .voidhull import (
+    VoidHullError,
+    SeedNotInVoid,
+    NoClosedVoidRange,
+    VoidLeakError,
+    CapNotEligible,
+    ScoreCfg,
+    SoftCfg,
+    OpenCfg,
+    UQCfg,
+    VoidConfig,
+    VoidResult,
+    AlphaSweepResult,
+    MonteCarloResult,
+    maximin_levels,
+    build_void,
+    sweep_alpha,
+    monte_carlo,
+)
+
+from .manual_surface import (
+    ManualSurfaceError,
+    ManualSurfaceResult,
+    build_manual_surface,
+    validate_and_add_triangle,
+    validate_and_add_tetrahedron,
+)
     

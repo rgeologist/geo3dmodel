@@ -1657,7 +1657,7 @@ def build_stereonet_figure(
     proj = "polar" if projection == "polar" else ("wulff" if projection in ["equal_angle", "wulff"] else "schmidt")
     grid = "polar" if grid_type == "polar" else "equatorial"
 
-    snet = gkp.Stereonet(
+    snet = gkp.stereonet.Stereonet(
         projection=proj,
         backend="plotly",
         grid=True,
@@ -2044,7 +2044,7 @@ def add_pole_to_stereonet(
         calc_strike = strike
 
     proj = "polar" if projection == "polar" else ("wulff" if projection in ["equal_angle", "wulff"] else "schmidt")
-    snet = gkp.Stereonet(projection=proj, backend="plotly", grid=False)
+    snet = gkp.stereonet.Stereonet(projection=proj, backend="plotly", grid=False)
     from geokitpy.stereonet import pole2plunge_bearing
     pole_plunge, pole_bearing = pole2plunge_bearing(calc_strike, dip)
     x, y = snet.to_xy(pole_bearing, pole_plunge)
@@ -2099,7 +2099,7 @@ def add_great_circle_to_stereonet(
         **kwargs: Extra arguments passed to go.Scatter.
     """
     proj = "polar" if projection == "polar" else ("wulff" if projection in ["equal_angle", "wulff"] else "schmidt")
-    snet = gkp.Stereonet(projection=proj, backend="plotly", grid=False)
+    snet = gkp.stereonet.Stereonet(projection=proj, backend="plotly", grid=False)
     from geokitpy.stereonet import plane, geographic2plunge_bearing
     lons, lats = plane(strike, dip, segments=npoints)
     pl, br = geographic2plunge_bearing(lons, lats)
@@ -2118,4 +2118,489 @@ def add_great_circle_to_stereonet(
         showlegend=False,
         **kwargs
     ))
+
+
+# ---------------------------------------------------------------------------
+# Seeded Void Hull Plotly Helpers
+# ---------------------------------------------------------------------------
+
+def create_void_mesh_traces(
+    mesh_vertices: ArrayLike,
+    mesh_faces: ArrayLike,
+    face_kind: Optional[ArrayLike] = None,
+    *,
+    color: str = "#00cc96",
+    opacity: float = 0.45,
+    name: str = "Void Hull",
+    show_cap: bool = True,
+    cap_color: str = "#94a3b8",
+    leak_color: str = "#ef4444",
+    draw_outline: bool = True,
+    custom_info: Optional[str] = None,
+) -> List[go.BaseTraceType]:
+    """Build 3D Mesh3d traces for a void hull separated by face kind.
+
+    Face kind encoding: ``0 = data``, ``1 = cap`` (synthetic), ``2 = domain`` (leak).
+    """
+    from collections import Counter
+
+    verts = np.asarray(mesh_vertices, dtype=float)
+    faces = np.asarray(mesh_faces, dtype=int)
+    if verts.size == 0 or faces.size == 0:
+        return []
+
+    if face_kind is None:
+        kinds = np.zeros(len(faces), dtype=np.int8)
+    else:
+        kinds = np.asarray(face_kind, dtype=np.int8)
+
+    traces: List[go.BaseTraceType] = []
+
+    groups = [
+        (0, color, opacity, name, "Data-supported"),
+        (1, cap_color, min(opacity, 0.35), f"{name} (cap)", "Synthetic cap"),
+        (2, leak_color, min(opacity + 0.15, 0.85), f"{name} (leak)", "Domain leak"),
+    ]
+
+    for kind_code, g_color, g_opacity, g_name, kind_label in groups:
+        if kind_code == 1 and not show_cap:
+            continue
+        mask = kinds == kind_code
+        if not np.any(mask):
+            continue
+        sub_faces = faces[mask]
+        hover = f"<b>{g_name}</b><br>{kind_label}<br>Triangles: {len(sub_faces):,}"
+        if custom_info:
+            hover += f"<br>{custom_info}"
+        hover += "<extra></extra>"
+        traces.append(
+            go.Mesh3d(
+                x=verts[:, 0],
+                y=verts[:, 1],
+                z=verts[:, 2],
+                i=sub_faces[:, 0],
+                j=sub_faces[:, 1],
+                k=sub_faces[:, 2],
+                color=g_color,
+                opacity=g_opacity,
+                name=g_name,
+                hovertemplate=hover,
+                showlegend=False,
+            )
+        )
+
+    if draw_outline:
+        data_faces = faces[kinds == 0]
+        if len(data_faces) > 0:
+            edge_counts: Counter = Counter()
+            for tri_f in data_faces:
+                a, b, c = int(tri_f[0]), int(tri_f[1]), int(tri_f[2])
+                for e in ((a, b), (b, c), (c, a)):
+                    key = (min(e[0], e[1]), max(e[0], e[1]))
+                    edge_counts[key] += 1
+            boundary_edges = [e for e, cnt in edge_counts.items() if cnt == 1]
+            if boundary_edges:
+                lx: List[Optional[float]] = []
+                ly: List[Optional[float]] = []
+                lz: List[Optional[float]] = []
+                for a, b in boundary_edges:
+                    lx.extend([float(verts[a, 0]), float(verts[b, 0]), None])
+                    ly.extend([float(verts[a, 1]), float(verts[b, 1]), None])
+                    lz.extend([float(verts[a, 2]), float(verts[b, 2]), None])
+                traces.append(
+                    go.Scatter3d(
+                        x=lx,
+                        y=ly,
+                        z=lz,
+                        mode="lines",
+                        line=dict(color=color, width=3.0),
+                        name=f"{name} rim",
+                        hoverinfo="none",
+                        showlegend=False,
+                    )
+                )
+
+    return traces
+
+
+def create_seed_marker_trace(
+    seed: Sequence[float],
+    name: str = "Void Seed",
+    color: str = "#ffea00",
+    size: int = 8,
+) -> go.Scatter3d:
+    """Build a vivid diamond marker trace for the active 3D void seed point."""
+    sx, sy, sz = float(seed[0]), float(seed[1]), float(seed[2])
+    return go.Scatter3d(
+        x=[sx],
+        y=[sy],
+        z=[sz],
+        mode="markers",
+        marker=dict(
+            size=size,
+            color=color,
+            symbol="diamond",
+            line=dict(color="#111111", width=2),
+        ),
+        name=name,
+        hovertemplate=(
+            f"<b>{name}</b><br>"
+            "x: %{x:.3f}<br>y: %{y:.3f}<br>z: %{z:.3f}<extra></extra>"
+        ),
+        showlegend=False,
+    )
+
+
+def create_seed_ray_trace(
+    p0: Sequence[float],
+    p1: Sequence[float],
+    name: str = "Seed Sightline",
+    color: str = "#00f5d4",
+) -> go.Scatter3d:
+    """Build a dashed 3D sightline trace used during two-view seed ray picking."""
+    return go.Scatter3d(
+        x=[float(p0[0]), float(p1[0])],
+        y=[float(p0[1]), float(p1[1])],
+        z=[float(p0[2]), float(p1[2])],
+        mode="lines",
+        line=dict(color=color, width=4, dash="dash"),
+        name=name,
+        hoverinfo="none",
+        showlegend=False,
+    )
+
+
+def create_soft_intruders_trace(
+    points: ArrayLike,
+    soft_report: Optional[pd.DataFrame],
+    name: str = "Soft Intruders",
+    color: str = "#ff6b6b",
+) -> Optional[go.Scatter3d]:
+    """Build a Scatter3d marker trace for soft points lying inside the void."""
+    if soft_report is None or soft_report.empty:
+        return None
+    intruders = soft_report[soft_report["inside_void"].astype(bool)]
+    if intruders.empty:
+        return None
+
+    pts = np.asarray(points, dtype=float)
+    idxs = intruders["idx"].to_numpy(dtype=int)
+    valid = (idxs >= 0) & (idxs < len(pts))
+    if not np.any(valid):
+        return None
+    intruders = intruders.iloc[np.flatnonzero(valid)]
+    sub_pts = pts[idxs[valid]]
+
+    hover_texts = []
+    for _, row in intruders.iterrows():
+        dv = row.get("dV_loo")
+        dv_txt = f"{dv:.3g}" if dv is not None and np.isfinite(dv) else "n/a"
+        hover_texts.append(
+            f"<b>{name}</b> (#{int(row['idx'])})<br>"
+            f"w: {float(row['w']):.3f}<br>"
+            f"d_nn_hard: {float(row['d_nn_hard']):.3g}<br>"
+            f"dV_loo: {dv_txt}"
+        )
+
+    return go.Scatter3d(
+        x=sub_pts[:, 0],
+        y=sub_pts[:, 1],
+        z=sub_pts[:, 2],
+        mode="markers",
+        marker=dict(
+            size=6,
+            color=color,
+            symbol="x",
+            line=dict(color="#ffffff", width=1),
+        ),
+        text=hover_texts,
+        hovertemplate="%{text}<extra></extra>",
+        name=name,
+        showlegend=False,
+    )
+
+
+def build_void_sweep_figure(
+    exact_alphas: ArrayLike,
+    exact_volumes: ArrayLike,
+    *,
+    current_alpha: float,
+    alpha_leak: float,
+    alpha_seed_max: float,
+) -> go.Figure:
+    """Build a compact dark-themed V(alpha) step curve with leak and current-alpha markers."""
+    a_arr = np.asarray(exact_alphas, dtype=float)
+    v_arr = np.asarray(exact_volumes, dtype=float)
+
+    fig = go.Figure()
+    if a_arr.size > 0 and v_arr.size > 0:
+        # Sort ascending alpha for clean step plot
+        order = np.argsort(a_arr)
+        a_plot = a_arr[order]
+        v_plot = v_arr[order]
+        # Append zero-volume point right at alpha_seed_max
+        a_plot = np.append(a_plot, float(alpha_seed_max))
+        v_plot = np.append(v_plot, 0.0)
+
+        fig.add_trace(
+            go.Scatter(
+                x=a_plot,
+                y=v_plot,
+                mode="lines",
+                line=dict(color="#00cc96", width=2, shape="hv"),
+                name="V(α)",
+                hovertemplate="α: %{x:.3g}<br>V: %{y:.3g}<extra></extra>",
+                showlegend=False,
+            )
+        )
+        max_v = float(np.max(v_plot)) if len(v_plot) > 0 else 1.0
+        min_a = float(np.min(a_plot))
+    else:
+        max_v = 1.0
+        min_a = 0.0
+
+    # Shaded leak region (alpha < alpha_leak)
+    if np.isfinite(alpha_leak) and alpha_leak > min_a:
+        fig.add_vrect(
+            x0=min_a,
+            x1=float(alpha_leak),
+            fillcolor="rgba(239, 68, 68, 0.16)",
+            line_width=0,
+            annotation_text="leak",
+            annotation_position="top left",
+            annotation_font=dict(size=9, color="#fca5a5"),
+        )
+        fig.add_vline(
+            x=float(alpha_leak),
+            line=dict(color="#ef4444", width=1.2, dash="dash"),
+        )
+
+    # Current alpha marker
+    fig.add_vline(
+        x=float(current_alpha),
+        line=dict(color="#ffea00", width=1.8, dash="solid"),
+    )
+
+    # alpha_seed_max marker
+    if np.isfinite(alpha_seed_max):
+        fig.add_vline(
+            x=float(alpha_seed_max),
+            line=dict(color="#94a3b8", width=1.0, dash="dot"),
+        )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#161622",
+        plot_bgcolor="#1b1c2b",
+        margin=dict(l=38, r=10, t=12, b=30),
+        height=145,
+        xaxis=dict(title="α", title_font=dict(size=10), tickfont=dict(size=9), gridcolor="#2d2f45"),
+        yaxis=dict(
+            title="V",
+            title_font=dict(size=10),
+            tickfont=dict(size=9),
+            gridcolor="#2d2f45",
+            range=[0, max(max_v * 1.08, 1e-6)],
+        ),
+        showlegend=False,
+    )
+    return fig
+
+
+def create_manual_surface_traces(
+    vertices: ArrayLike,
+    faces: ArrayLike,
+    *,
+    color: str = "#f59e0b",
+    opacity: float = 0.5,
+    name: str = "Manual Surface",
+    show_markers: bool = False,
+    vertex_point_indices: Optional[Sequence[int]] = None,
+    pending_vertices: Optional[ArrayLike] = None,
+    interactive_picking: bool = False,
+    custom_info: Optional[str] = None,
+) -> List[go.BaseTraceType]:
+    """Build Plotly 3D traces for a manually picked triangulated surface.
+
+    Args:
+        vertices: ``(N, 3)`` array-like of vertex coordinates (may be empty if
+            only ``pending_vertices`` are drawn before the 1st simplex).
+        faces: ``(M, 3)`` array-like of triangle indices.
+        color: Surface fill and wireframe hex color.
+        opacity: Mesh opacity in ``[0, 1]``.
+        name: Display name for hover text and trace labeling.
+        show_markers: When True, draw clickable vertex markers for existing
+            surface vertices (useful while adding adjacent simplices).
+        vertex_point_indices: Optional original point-cloud indices aligned with
+            ``vertices``. When provided with ``show_markers=True``, attaches
+            ``customdata={"manual_vertex_idx": idx}`` for direct re-picking.
+        pending_vertices: Optional ``(P, 3)`` coordinates of in-progress clicks
+            before the current triangle/tetrahedron is committed.
+        interactive_picking: When True, set ``hoverinfo="skip"`` on mesh/edge
+            overlays so clicks pass cleanly to the point cloud or vertex markers,
+            and draw the full triangle wireframe.
+        custom_info: Optional extra HTML hover line for saved surfaces.
+
+    Returns:
+        List of Plotly 3D traces.
+    """
+    from collections import Counter
+
+    verts = np.asarray(vertices, dtype=float)
+    if verts.size == 0:
+        verts = np.empty((0, 3), dtype=float)
+    else:
+        verts = np.atleast_2d(verts)
+
+    tris = np.asarray(faces, dtype=np.int64)
+    if tris.size == 0:
+        tris = np.empty((0, 3), dtype=np.int64)
+    else:
+        tris = np.atleast_2d(tris)
+
+    traces: List[go.BaseTraceType] = []
+
+    if len(verts) > 0 and len(tris) > 0:
+        mesh_kwargs: Dict[str, Any] = dict(
+            x=verts[:, 0],
+            y=verts[:, 1],
+            z=verts[:, 2],
+            i=tris[:, 0],
+            j=tris[:, 1],
+            k=tris[:, 2],
+            color=color,
+            opacity=float(opacity),
+            name=name,
+            flatshading=True,
+            showlegend=False,
+        )
+        if interactive_picking:
+            mesh_kwargs["hoverinfo"] = "skip"
+        else:
+            hover = f"<b>{name}</b><br>Vertices: {len(verts)}<br>Triangles: {len(tris)}"
+            if custom_info:
+                hover += f"<br>{custom_info}"
+            mesh_kwargs["hovertemplate"] = hover + "<extra></extra>"
+        traces.append(go.Mesh3d(**mesh_kwargs))
+
+        # Wireframe: full edges during interactive picking, boundary edges otherwise
+        edge_counts: Counter = Counter()
+        for tri in tris:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                edge_counts[(min(u, v), max(u, v))] += 1
+
+        edges_to_draw = (
+            list(edge_counts.keys())
+            if interactive_picking
+            else [e for e, cnt in edge_counts.items() if cnt == 1]
+        )
+        if edges_to_draw:
+            lx: List[Optional[float]] = []
+            ly: List[Optional[float]] = []
+            lz: List[Optional[float]] = []
+            for a, b in edges_to_draw:
+                lx.extend([float(verts[a, 0]), float(verts[b, 0]), None])
+                ly.extend([float(verts[a, 1]), float(verts[b, 1]), None])
+                lz.extend([float(verts[a, 2]), float(verts[b, 2]), None])
+            traces.append(
+                go.Scatter3d(
+                    x=lx,
+                    y=ly,
+                    z=lz,
+                    mode="lines",
+                    line=dict(color=color, width=2.5 if interactive_picking else 3.0),
+                    name=f"{name} edges",
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+
+    if show_markers and len(verts) > 0:
+        marker_kwargs: Dict[str, Any] = dict(
+            x=verts[:, 0],
+            y=verts[:, 1],
+            z=verts[:, 2],
+            mode="markers",
+            marker=dict(
+                size=7,
+                color=color,
+                symbol="circle",
+                line=dict(color="#ffffff", width=1.5),
+            ),
+            name=f"{name} vertices",
+            showlegend=False,
+        )
+        if vertex_point_indices is not None and len(vertex_point_indices) == len(verts):
+            marker_kwargs["customdata"] = [
+                {"manual_vertex_idx": int(idx)} for idx in vertex_point_indices
+            ]
+            marker_kwargs["hovertemplate"] = (
+                "Surface Vertex #%{customdata.manual_vertex_idx}<extra></extra>"
+            )
+        elif interactive_picking:
+            marker_kwargs["hoverinfo"] = "skip"
+        else:
+            marker_kwargs["hovertemplate"] = (
+                f"<b>{name}</b><br>"
+                "x: %{x:.3f}<br>y: %{y:.3f}<br>z: %{z:.3f}<extra></extra>"
+            )
+        traces.append(go.Scatter3d(**marker_kwargs))
+
+    # Pending in-progress picks (cyan markers + numbered labels + dashed guide)
+    if pending_vertices is not None:
+        pverts = np.asarray(pending_vertices, dtype=float)
+        if pverts.size > 0:
+            pverts = np.atleast_2d(pverts)
+            if len(pverts) == 2:
+                traces.append(
+                    go.Scatter3d(
+                        x=[float(pverts[0, 0]), float(pverts[1, 0])],
+                        y=[float(pverts[0, 1]), float(pverts[1, 1])],
+                        z=[float(pverts[0, 2]), float(pverts[1, 2])],
+                        mode="lines",
+                        line=dict(color="#00f5d4", width=3.5, dash="dash"),
+                        name=f"{name} pending edge",
+                        hoverinfo="skip",
+                        showlegend=False,
+                    )
+                )
+            elif len(pverts) >= 3:
+                tri_pts = np.vstack([pverts[:3], pverts[:1]])
+                traces.append(
+                    go.Scatter3d(
+                        x=tri_pts[:, 0].tolist(),
+                        y=tri_pts[:, 1].tolist(),
+                        z=tri_pts[:, 2].tolist(),
+                        mode="lines",
+                        line=dict(color="#00f5d4", width=3.5, dash="dash"),
+                        name=f"{name} pending face",
+                        hoverinfo="skip",
+                        showlegend=False,
+                    )
+                )
+
+            traces.append(
+                go.Scatter3d(
+                    x=pverts[:, 0],
+                    y=pverts[:, 1],
+                    z=pverts[:, 2],
+                    mode="markers+text",
+                    marker=dict(
+                        size=9,
+                        color="#00f5d4",
+                        symbol="diamond",
+                        line=dict(color="#111111", width=1.5),
+                    ),
+                    text=[str(i + 1) for i in range(len(pverts))],
+                    textposition="top center",
+                    textfont=dict(color="#00f5d4", size=12),
+                    name=f"{name} pending picks",
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+
+    return traces
+
 
